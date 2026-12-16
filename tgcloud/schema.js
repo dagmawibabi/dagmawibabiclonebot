@@ -50,3 +50,24 @@ export const admins = table('admins', {
   userId: integer('user_id').primaryKey(),
   addedAt: integer('added_at').notNull(),
 });
+
+// Settings entered in chat. scope 'global' = bot defaults (admins), 'u:<telegram id>' = one user's own.
+// A user's value wins over the bot default, which wins over .env, which wins over the built-in default.
+export const settings = table('settings', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  scope: text('scope').notNull(),
+  field: text('field').notNull(),
+  value: text('value').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  updatedBy: integer('updated_by').notNull(),
+}, (t) => ({
+  scopeFieldIdx: index('idx_settings_scope_field').on(t.scope, t.field),
+}));
+
+// A settings prompt waiting for the user's next message ("Send the model id…").
+export const pending = table('pending', {
+  key: text('key').primaryKey(), // '<chat id>:<user id>'
+  scope: text('scope').notNull(),
+  field: text('field').notNull(),
+  createdAt: integer('created_at').notNull(),
+});

@@ -4,7 +4,10 @@ import { stops, transcript, turns } from '../schema.js';
 import { HISTORY_LIMIT, RICH_TEXT_LIMIT, STORED_TURN_LIMIT } from './constants.js';
 import { ModelError, streamReply } from './model.js';
 import { logError, recentLogs } from './log.js';
-import { onAdminCommand } from './admin.js';
+import { isAdmin, onAdminCallback, onAdminCommand } from './admin.js';
+import { resolveConfig } from './config.js';
+import { cancelPending, onSettingsCallback, openSettings, quickSet, takePendingInput } from './settings.js';
+import { onMenuCallback, openMenu } from './menu.js';
 
 let me = null;
 async function botUser() {
@@ -47,14 +50,6 @@ async function send(chatId, markdown, replyTo) {
     if (!(error instanceof BotApiError)) throw error;
     return api.sendMessage({ chat_id: chatId, text: clip(markdown, 4000), ...reply });
   }
-}
-
-async function welcome(chatId) {
-  await send(chatId, [
-    '# Hey 👋',
-    'I am a fine-tuned model trained to talk like Dagmawi Babi. Just send a message and I will answer.',
-    '`/new` starts a fresh conversation.',
-  ].join('\n\n'));
 }
 
 async function resetChat(chatId) {
@@ -121,6 +116,9 @@ async function reply(message, text) {
   // Some chat templates want the conversation to open with a user turn.
   while (history.length && history[0].role !== 'user') history.shift();
 
+  // The sender's settings: theirs, else the bot defaults, else .env.
+  const config = await resolveConfig(userId, { admin: await isAdmin(userId) });
+
   // Drafts stream into private chats only; groups get the finished message.
   const draftId = Math.floor(Math.random() * 2_000_000_000) + 1;
   let content = '';
@@ -168,6 +166,7 @@ async function reply(message, text) {
   try {
     result = await streamReply(
       fetch,
+      config,
       history,
       async (event) => {
         const first = event.type === 'content' && !content;
@@ -195,7 +194,7 @@ async function reply(message, text) {
       return;
     }
     await record(message, text, { error: 'Empty reply.' });
-    await logError(chatId, userId, `Empty reply (route ${result.route}${reasoning ? ', it only thought; raise MAX_TOKENS' : ''}).`);
+    await logError(chatId, userId, `Empty reply (route ${result.route}${reasoning ? ', it only thought; raise Max tokens in /settings' : ''}).`);
     if (saved?.id != null) await db.delete(turns).where(eq(turns.id, saved.id)).run();
     await api.sendMessage({ chat_id: chatId, text: 'I came up empty that time. Try again?' });
     return;
@@ -222,21 +221,31 @@ async function addressedText(message) {
 export async function onMessage(message) {
   const chatId = message.chat.id;
   const raw = (message.text || '').trim();
+  const userId = message.from?.id || chatId;
+  const isPrivate = message.chat.type === 'private';
   const command = parseCommand(raw);
   if (command) {
-    if (command.target && message.chat.type !== 'private') {
+    if (command.target && !isPrivate) {
       const bot = await botUser();
       if (command.target.toLowerCase() !== String(bot.username).toLowerCase()) return;
     }
-    if (command.name === 'start' || command.name === 'help') return welcome(chatId);
+    if (isPrivate) await cancelPending(chatId, userId); // a command abandons a half-finished setting
+    const args = raw.replace(/^\/\S+\s*/, '');
+    if (command.name === 'start' || command.name === 'help' || command.name === 'menu') return openMenu(chatId, userId, isPrivate);
     if (command.name === 'new' || command.name === 'reset') return resetChat(chatId);
     if (command.name === 'logs') return showLogs(chatId);
     if (command.name === 'admin') return onAdminCommand(message, raw);
-    if (message.chat.type === 'private') {
-      await api.sendMessage({ chat_id: chatId, text: 'Unknown command. Just send a message to chat, or /new to start over.' });
+    if (command.name === 'cancel') return api.sendMessage({ chat_id: chatId, text: 'Cancelled.' });
+    if (command.name === 'settings' || command.name === 'set') {
+      if (!isPrivate) return api.sendMessage({ chat_id: chatId, text: 'Open settings in a private chat with me.' });
+      return command.name === 'set' && args ? quickSet(message, args) : openSettings(chatId, userId, 'u');
     }
+    if (isPrivate) return openMenu(chatId, userId, true);
     return;
   }
+
+  // A settings prompt is waiting for this message.
+  if (raw && (await takePendingInput(message, raw))) return;
 
   const text = await addressedText(message);
   if (!text) {
@@ -246,4 +255,12 @@ export async function onMessage(message) {
     return;
   }
   await reply(message, text);
+}
+
+// Every button press: the menu, settings, then the admin panel.
+export async function onCallback(query) {
+  if (await onMenuCallback(query, { resetChat, showLogs })) return;
+  if (await onSettingsCallback(query)) return;
+  if (await onAdminCallback(query)) return;
+  await api.answerCallbackQuery({ callback_query_id: query.id }).catch(() => {});
 }

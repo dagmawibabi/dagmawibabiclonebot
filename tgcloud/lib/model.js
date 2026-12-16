@@ -1,12 +1,4 @@
-import { FINETUNE_BASE } from './constants.js';
-import {
-  CLONE_MODEL,
-  MAX_TOKENS,
-  REASONING_EFFORT,
-  SCHOLARXIV_API_KEY,
-  SYSTEM_PROMPT,
-  TEMPERATURE,
-} from './secrets.js';
+import { FINETUNE_BASE, MCP_URL } from './constants.js';
 
 // A failure the user should see in plain words, with the raw detail kept for /logs.
 export class ModelError extends Error {
@@ -18,6 +10,9 @@ export class ModelError extends Error {
 
 function friendly(status, message) {
   const text = String(message || '');
+  if (/no fine-tune called/i.test(text)) {
+    return 'That fine-tune is not in the ScholarXIV account of the key in use. Check the model and key in Settings.';
+  }
   if (/weights not found|not found for model_path/i.test(text)) {
     return 'My fine-tuned weights are offline right now (they expired on Tinker). Ask the owner to retrain or point me at a live run.';
   }
@@ -64,30 +59,28 @@ async function consume(buffer, onEvent) {
   return { rest, done: false };
 }
 
-// Streams a reply from the fine-tune. `history` is [{ role, content }] oldest first.
-export async function streamReply(fetch, history, onEvent, shouldStop) {
-  if (!SCHOLARXIV_API_KEY) {
-    throw new ModelError('I am not set up yet: the owner still needs to add a ScholarXIV API key.', 'SCHOLARXIV_API_KEY is empty');
+function checkConfig(config) {
+  if (!config.key) {
+    throw new ModelError('No ScholarXIV API key is set yet. Open /settings to add one.', 'No ScholarXIV key configured');
   }
-  const messages = SYSTEM_PROMPT ? [{ role: 'system', content: SYSTEM_PROMPT }, ...history] : history;
-  const body = {
-    model: CLONE_MODEL,
-    messages,
-    stream: true,
-    temperature: TEMPERATURE,
-    max_tokens: MAX_TOKENS,
-  };
-  if (REASONING_EFFORT) body.reasoning_effort = REASONING_EFFORT;
+  if (!config.model) {
+    throw new ModelError('No model is set yet. Open /settings and pick one.', 'No model configured');
+  }
+}
 
+function requestBody(config, history, stream) {
+  const messages = config.system ? [{ role: 'system', content: config.system }, ...history] : history;
+  const body = { model: config.model, messages, stream, temperature: config.temperature, max_tokens: config.maxTokens };
+  if (config.reasoning) body.reasoning_effort = config.reasoning;
+  return body;
+}
+
+async function post(fetch, config, body) {
   const response = await fetch(`${FINETUNE_BASE}/chat/completions`, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${SCHOLARXIV_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
+    headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-
   if (!response.ok) {
     let detail = `ScholarXIV returned ${response.status}`;
     try {
@@ -98,7 +91,13 @@ export async function streamReply(fetch, history, onEvent, shouldStop) {
     }
     throw new ModelError(friendly(response.status, detail), detail);
   }
+  return response;
+}
 
+// Streams a reply. `config` comes from resolveConfig; `history` is [{ role, content }] oldest first.
+export async function streamReply(fetch, config, history, onEvent, shouldStop) {
+  checkConfig(config);
+  const response = await post(fetch, config, requestBody(config, history, true));
   const route = response.headers.get('x-tinker-route') || 'sampling';
   const decoder = new TextDecoder();
   let buffer = '';
@@ -115,4 +114,45 @@ export async function streamReply(fetch, history, onEvent, shouldStop) {
   }
   if (!stopped && buffer.trim()) await consume(`${buffer}\n\n`, onEvent);
   return { stopped, route };
+}
+
+// One short non-streaming call, for the Settings "Test" button.
+export async function testModel(fetch, config) {
+  checkConfig(config);
+  const started = Date.now();
+  const response = await post(fetch, config, requestBody(config, [{ role: 'user', content: 'Hi! Reply in one short sentence.' }], false));
+  const payload = await response.json();
+  const message = payload?.choices?.[0]?.message || {};
+  return {
+    route: response.headers.get('x-tinker-route') || 'sampling',
+    reply: String(message.content || '').trim(),
+    thought: Boolean(message.reasoning_content),
+    finish: payload?.choices?.[0]?.finish_reason || '',
+    ms: Date.now() - started,
+  };
+}
+
+// The key's fine-tunes, from ScholarXIV's MCP server (list_finetuned_models).
+export async function listFinetunes(fetch, key) {
+  if (!key) throw new ModelError('Add a ScholarXIV API key first.', 'No key for listing fine-tunes');
+  const response = await fetch(MCP_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_finetuned_models', arguments: {} } }),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new ModelError(friendly(response.status, text), `list_finetuned_models ${response.status}: ${text.slice(0, 300)}`);
+  const line = text.split('\n').find((l) => l.startsWith('data:'));
+  const rpc = JSON.parse(line ? line.slice(5).trim() : text);
+  const result = rpc?.result;
+  if (!result || result.isError) {
+    const detail = result?.content?.[0]?.text || rpc?.error?.message || 'list_finetuned_models failed';
+    throw new ModelError('Could not list your fine-tunes. Check the key in Settings.', detail);
+  }
+  const models = JSON.parse(result.content?.[0]?.text || '[]');
+  return (Array.isArray(models) ? models : []).map((m) => ({ id: m.id, name: m.name || m.id, servable: Boolean(m.servable) }));
 }

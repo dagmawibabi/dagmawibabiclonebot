@@ -1,7 +1,5 @@
-import { api } from 'sdk';
-import { onAdminCallback } from '../lib/admin.js';
+import { onCallback } from '../lib/chat.js';
 
-export default async function callbackQuery(query) {
-  if (await onAdminCallback(query)) return;
-  await api.answerCallbackQuery({ callback_query_id: query.id }).catch(() => {});
+export default function callbackQuery(query) {
+  return onCallback(query);
 }

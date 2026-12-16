@@ -1,4 +1,4 @@
-import { api, db, BotApiError } from 'sdk';
+import { api, db, BotApiError, InputFile } from 'sdk';
 import { eq, sql } from 'sdk/db';
 import { admins } from '../schema.js';
 import { ADMIN_CODE } from './secrets.js';
@@ -43,6 +43,99 @@ export async function isAdmin(userId) {
   return Boolean(row);
 }
 
+// With no ADMIN_CODE configured, the first person to ask becomes admin (a bot set up from chat alone).
+export async function canClaimAdmin() {
+  if (ADMIN_CODE) return false;
+  return (await db.$count(admins)) === 0;
+}
+
+async function makeAdmin(userId) {
+  await db.insert(admins).values({ userId, addedAt: Date.now() }).onConflictDoNothing({ target: admins.userId }).run();
+}
+
+/** The menu's Admin button: opens the panel for admins, or claims it when nobody has. */
+export async function openAdmin(chatId, userId, messageId) {
+  if (!(await isAdmin(userId))) {
+    if (!(await canClaimAdmin())) {
+      await api.sendMessage({ chat_id: chatId, text: 'Admin needs a code: send /admin <code>.' });
+      return;
+    }
+    await makeAdmin(userId);
+    await api.sendMessage({ chat_id: chatId, text: 'No admin was set up yet, so you are now the admin. Set ADMIN_CODE in .env if others should join later.' });
+  }
+  await show(chatId, await homeView(0), messageId);
+}
+
+// ---- exports ----
+
+function exportName(row) {
+  return row.username ? `@${row.username}` : (row.name || `id ${row.user_id}`);
+}
+
+/** Sends the transcript (all, or one person's) as a readable Markdown file and a JSON Lines file. */
+async function sendExport(chatId, userId) {
+  const filter = userId == null ? sql`` : sql`WHERE user_id = ${userId}`;
+  const rows = [];
+  for (let offset = 0; ; offset += 500) {
+    const page = await db.all(sql`SELECT * FROM transcript ${filter} ORDER BY id ASC LIMIT 500 OFFSET ${offset}`);
+    rows.push(...page);
+    if (page.length < 500) break;
+  }
+  if (!rows.length) {
+    await api.sendMessage({ chat_id: chatId, text: 'Nothing to export yet.' });
+    return;
+  }
+
+  const label = userId == null ? 'all chats' : exportName(rows[rows.length - 1]);
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  const slug = userId == null ? 'all' : String(rows[rows.length - 1].username || userId).replace(/[^\w-]/g, '');
+  const people = new Set(rows.map((r) => r.user_id)).size;
+
+  // Markdown, grouped by chat so each conversation reads in order.
+  const byChat = new Map();
+  for (const row of rows) {
+    if (!byChat.has(row.chat_id)) byChat.set(row.chat_id, []);
+    byChat.get(row.chat_id).push(row);
+  }
+  const md = [`# Transcript: ${label}`, '', `Exported ${new Date().toISOString()} · ${rows.length} messages · ${people} people · ${byChat.size} chats`, ''];
+  for (const [chat, items] of byChat) {
+    const first = items[0];
+    const title = first.chat_type === 'private' ? `Private chat with ${exportName(first)}` : `${first.chat_title || 'Group'} (${first.chat_type})`;
+    md.push(`## ${title}`, `chat id ${chat}`, '');
+    for (const row of items) {
+      md.push(`**${exportName(row)}** · ${new Date(row.created_at).toISOString().replace('T', ' ').slice(0, 19)} UTC`, '');
+      md.push(...String(row.prompt).split('\n').map((l) => `> ${l}`), '');
+      md.push(row.reply != null ? `**Model:** ${row.reply}` : `**Error:** ${row.error || 'no reply'}`, '', '---', '');
+    }
+  }
+  const jsonl = rows.map((r) => JSON.stringify({
+    id: r.id,
+    at: new Date(r.created_at).toISOString(),
+    chat_id: r.chat_id,
+    chat_type: r.chat_type,
+    chat_title: r.chat_title,
+    user_id: r.user_id,
+    username: r.username,
+    name: r.name,
+    prompt: r.prompt,
+    reply: r.reply,
+    error: r.error,
+  })).join('\n');
+
+  const encoder = new TextEncoder();
+  await api.sendMediaGroup({
+    chat_id: chatId,
+    media: [
+      { type: 'document', media: new InputFile(encoder.encode(md.join('\n')), `transcript-${slug}-${stamp}.md`, { type: 'text/markdown' }) },
+      {
+        type: 'document',
+        media: new InputFile(encoder.encode(`${jsonl}\n`), `transcript-${slug}-${stamp}.jsonl`, { type: 'application/x-ndjson' }),
+        caption: `📤 ${label}: ${rows.length} messages from ${people} ${people === 1 ? 'person' : 'people'}. Markdown to read, JSON Lines for tools.`,
+      },
+    ],
+  });
+}
+
 // ---- views: each returns { text, keyboard } ----
 
 export async function homeView(page) {
@@ -70,7 +163,8 @@ export async function homeView(page) {
   nav.push({ text: 'Latest messages', callback_data: 'a:r:0' });
   if (safe < pages - 1) nav.push({ text: 'Next ›', callback_data: `a:h:${safe + 1}` });
   keyboard.push(nav);
-  keyboard.push([{ text: '↻ Refresh', callback_data: `a:h:${safe}` }]);
+  keyboard.push([{ text: '📤 Export all chats', callback_data: 'a:x:all' }, { text: '⚙️ Bot defaults', callback_data: 's:m:g' }]);
+  keyboard.push([{ text: '« Menu', callback_data: 'm:home' }, { text: '↻ Refresh', callback_data: `a:h:${safe}` }]);
   return { text: lines.join('\n'), keyboard };
 }
 
@@ -108,6 +202,8 @@ export async function exchangesView({ userId, page }) {
   if (safe < pages - 1) nav.push({ text: 'Older ›', callback_data: `${base}:${safe + 1}` });
   const keyboard = [];
   if (nav.length) keyboard.push(nav);
+  if (userId != null) keyboard.push([{ text: '📤 Export this person', callback_data: `a:x:u:${userId}` }]);
+  else keyboard.push([{ text: '📤 Export all chats', callback_data: 'a:x:all' }]);
   keyboard.push([{ text: '« People', callback_data: 'a:h:0' }, { text: '↻ Refresh', callback_data: `${base}:${safe}` }]);
   return { text: clip(lines.join('\n'), TEXT_LIMIT), keyboard };
 }
@@ -143,8 +239,12 @@ export async function onAdminCommand(message, text) {
   if (!(await isAdmin(userId))) {
     const code = text.split(/\s+/)[1] || '';
     if (ADMIN_CODE && code === ADMIN_CODE) {
-      await db.insert(admins).values({ userId, addedAt: Date.now() }).onConflictDoNothing({ target: admins.userId }).run();
-      await api.sendMessage({ chat_id: chatId, text: 'You are now an admin. You can delete your /admin message.' });
+      await makeAdmin(userId);
+      await api.deleteMessage({ chat_id: chatId, message_id: message.message_id }).catch(() => {});
+      await api.sendMessage({ chat_id: chatId, text: 'You are now an admin.' });
+    } else if (await canClaimAdmin()) {
+      await makeAdmin(userId);
+      await api.sendMessage({ chat_id: chatId, text: 'No admin was set up yet, so you are now the admin. Set ADMIN_CODE in .env if others should join later.' });
     } else {
       await api.sendMessage({ chat_id: chatId, text: 'Unknown command. Just send a message to chat, or /new to start over.' });
       return;
@@ -163,7 +263,9 @@ export async function onAdminCallback(query) {
   const chatId = query.message?.chat.id ?? query.from.id;
   const messageId = query.message?.message_id;
   let match;
-  if ((match = /^a:h:(\d+)$/.exec(data))) await show(chatId, await homeView(Number(match[1])), messageId);
+  if (data === 'a:x:all') await sendExport(chatId, null);
+  else if ((match = /^a:x:u:(-?\d+)$/.exec(data))) await sendExport(chatId, Number(match[1]));
+  else if ((match = /^a:h:(\d+)$/.exec(data))) await show(chatId, await homeView(Number(match[1])), messageId);
   else if ((match = /^a:r:(\d+)$/.exec(data))) await show(chatId, await exchangesView({ page: Number(match[1]) }), messageId);
   else if ((match = /^a:u:(-?\d+):(\d+)$/.exec(data))) {
     await show(chatId, await exchangesView({ userId: Number(match[1]), page: Number(match[2]) }), messageId);
