@@ -1,0 +1,15 @@
+{
+  "name": "dagmawibabiclonebot",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@tgcloud/cli": "^0.2.0"
+  },
+  "scripts": {
+    "secrets": "node scripts/write-secrets.mjs",
+    "deploy": "node scripts/write-secrets.mjs && node scripts/cloud.mjs push",
+    "migrate": "node scripts/cloud.mjs migrate --yes",
+    "status": "node scripts/cloud.mjs status",
+    "webhook": "node scripts/cloud.mjs webhook"
+  }
+}

@@ -1,0 +1,10 @@
+# Machine state and dependencies
+.tgcloud/
+node_modules/
+
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+tgcloud/lib/secrets.js
+*.local
